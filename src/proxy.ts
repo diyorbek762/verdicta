@@ -8,8 +8,9 @@ export default function proxy(request: NextRequest) {
   
   const path = request.nextUrl.pathname;
   
-  // Allow access to the mobile-blocked page and static assets
-  if (isMobile && !path.startsWith('/mobile-blocked') && !path.startsWith('/_next') && !path.includes('.')) {
+  // Allow access to Verdicta MVP on mobile/Telegram Mini App, mobile-blocked page, and static assets
+  const isVerdicta = path === '/' || path.startsWith('/verdicta') || path.startsWith('/api/verdicta');
+  if (isMobile && !isVerdicta && !path.startsWith('/mobile-blocked') && !path.startsWith('/_next') && !path.includes('.')) {
     return NextResponse.redirect(new URL('/mobile-blocked', request.url));
   }
 
