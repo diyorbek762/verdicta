@@ -11,38 +11,38 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  title: "Mohiyat AI — Shartnoma xavfsizligini 30 soniyada tekshiring",
+  title: "Verdicta — Shartnomani tushunib imzolang",
   description:
-    "Sun'iy intellekt yordamida shartnomadagi yashirin jarimalar, xavfli bandlar va qonunga zid shartlarni avtomatik aniqlang. O'zbekiston Fuqarolik Kodeksiga asoslangan.",
+    "Shartnomangizdagi xavfli bandlarni O'zbekiston qonunlari va real hayotiy misollar asosida 30 soniyada tekshiring.",
   keywords: [
+    "Verdicta",
     "shartnoma tekshirish",
     "yuridik tahlil",
     "AI",
     "O'zbekiston",
     "Fuqarolik Kodeksi",
     "ijara shartnomasi",
-    "xizmat shartnomasi",
-    "penya",
-    "jarima",
+    "mehnat shartnomasi",
+    "kredit shartnomasi",
   ],
   openGraph: {
-    title: "Mohiyat AI — Avtomatik shartnoma tahlili",
+    title: "Verdicta — Shartnomani tushunib imzolang",
     description:
-      "Shartnomadagi yashirin xavflarni 30 soniyada aniqlang. Kichik biznes va frilanserlar uchun.",
+      "Shartnomadagi xavfli bandlarni toping. Ularni O'zbekiston qonunlari va real hayotiy misollar bilan solishtiring.",
     type: "website",
     locale: "uz_UZ",
-    siteName: "Mohiyat AI",
+    siteName: "Verdicta",
   },
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
-    title: "Mohiyat AI",
+    title: "Verdicta",
   },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#2563eb",
+  themeColor: "#2f6152",
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,

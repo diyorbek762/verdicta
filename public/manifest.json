@@ -1,11 +1,11 @@
 {
-  "name": "Mohiyat AI",
-  "short_name": "Mohiyat",
-  "description": "Shartnomalarni xavfsiz va tezkor sun'iy intellekt orqali tahlil qilish tizimi",
-  "start_url": "/",
+  "name": "Verdicta",
+  "short_name": "Verdicta",
+  "description": "Shartnomalarni O'zbekiston qonunlari va real hayotiy misollar asosida tekshirish tizimi",
+  "start_url": "/verdicta",
   "display": "standalone",
-  "background_color": "#f8fafc",
-  "theme_color": "#2563eb",
+  "background_color": "#f5f4ed",
+  "theme_color": "#2f6152",
   "orientation": "portrait-primary",
   "icons": [
     {
