@@ -154,13 +154,15 @@ async function generateStructured<T>(
   });
 }
 
-async function getPdfPageCount(bytes: Buffer): Promise<number> {
+async function getPdfInfo(bytes: Buffer): Promise<{ pageCount: number; extractedText: string }> {
   if (bytes.subarray(0, 5).toString("ascii") !== "%PDF-") {
     throw new Error("Invalid PDF header");
   }
   try {
     const pdf = await pdfParse(bytes);
-    if (pdf.numpages > 0) return pdf.numpages;
+    if (pdf.numpages > 0) {
+      return { pageCount: pdf.numpages, extractedText: (pdf.text || "").trim() };
+    }
   } catch {
     // Fallback when pdf-parse's bundled pdf.js fails under Next.js server runtime.
   }
@@ -168,9 +170,9 @@ async function getPdfPageCount(bytes: Buffer): Promise<number> {
   const countMatches = [...latin.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,200}?\/Count\s+(\d+)/g)]
     .map((m) => Number(m[1]))
     .filter((n) => Number.isFinite(n) && n > 0);
-  if (countMatches.length > 0) return Math.max(...countMatches);
+  if (countMatches.length > 0) return { pageCount: Math.max(...countMatches), extractedText: "" };
   const pageMatches = (latin.match(/\/Type\s*\/Page\b(?!s)/g) || []).length;
-  if (pageMatches > 0) return pageMatches;
+  if (pageMatches > 0) return { pageCount: pageMatches, extractedText: "" };
   throw new Error("No PDF pages found");
 }
 
@@ -239,12 +241,12 @@ async function getLawSnippets(text: string, category: string): Promise<LawContex
       db.rpc("match_legal_knowledge", {
         query_embedding: emb3072.embedding.values,
         match_threshold: 0.35,
-        match_count: 10,
+        match_count: 5,
       }),
       db.rpc("match_legal_documents", {
         query_embedding: emb768.embedding.values,
         match_threshold: 0.35,
-        match_count: 6,
+        match_count: 3,
       }),
     ]);
 
@@ -254,8 +256,9 @@ async function getLawSnippets(text: string, category: string): Promise<LawContex
         const nums = extractArticleNums(`${title} ${item.content_chunk}`);
         nums.forEach((n) => articleNumbers.add(n));
         const source = item.category && item.category !== "General" ? `${item.category} | ${title}` : title;
+        const body = item.content_chunk.replace(/&nbsp;/gi, " ").slice(0, 750);
         snippets.push(
-          `[Manba: ${source}]\n[Topilgan modda raqamlari: ${nums.length ? nums.map((n) => `${n}-modda`).join(", ") : "yo'q"}]\n${item.content_chunk.replace(/&nbsp;/gi, " ")}`,
+          `[Manba: ${source}]\n[Topilgan modda raqamlari: ${nums.length ? nums.map((n) => `${n}-modda`).join(", ") : "yo'q"}]\n${body}`,
         );
       }
     }
@@ -265,8 +268,9 @@ async function getLawSnippets(text: string, category: string): Promise<LawContex
         const title = cleanLawText(doc.codex_name);
         const nums = extractArticleNums(`${doc.article_num || ""} ${doc.content}`);
         nums.forEach((n) => articleNumbers.add(n));
+        const body = doc.content.slice(0, 750);
         snippets.push(
-          `[Manba: ${title}${doc.article_num ? ` | ${doc.article_num}` : ""}]\n[Topilgan modda raqamlari: ${nums.length ? nums.map((n) => `${n}-modda`).join(", ") : "yo'q"}]\n${doc.content}`,
+          `[Manba: ${title}${doc.article_num ? ` | ${doc.article_num}` : ""}]\n[Topilgan modda raqamlari: ${nums.length ? nums.map((n) => `${n}-modda`).join(", ") : "yo'q"}]\n${body}`,
         );
       }
     }
@@ -277,7 +281,7 @@ async function getLawSnippets(text: string, category: string): Promise<LawContex
         articleNumbers,
       };
     }
-    return { text: snippets.join("\n\n"), articleNumbers };
+    return { text: snippets.join("\n\n").slice(0, 6000), articleNumbers };
   } catch {
     return {
       text: "Qonun bazasiga ulanib bo'lmadi. Qonun nomi yoki moddasini taxmin qilmang; NULL deb yozing.",
@@ -292,10 +296,13 @@ async function findRealCase(riskTag: string, clauseText: string): Promise<Matche
 
   try {
     const embeddingModel = genAI.getGenerativeModel({ model: "gemini-embedding-2" });
-    const result = await embeddingModel.embedContent({
-      content: { role: "user", parts: [{ text: clauseText }] },
-      outputDimensionality: 768,
-    } as never);
+    const result = await Promise.race([
+      embeddingModel.embedContent({
+        content: { role: "user", parts: [{ text: clauseText }] },
+        outputDimensionality: 768,
+      } as never),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Embedding timeout")), 6000)),
+    ]);
     const { data, error } = await db.rpc("match_real_cases", {
       query_embedding: result.embedding.values,
       query_tags: [riskTag],
@@ -339,22 +346,32 @@ export async function POST(request: NextRequest) {
   }
 
   const bytes = Buffer.from(await file.arrayBuffer());
+  let prefetchedPdfText = "";
   if (file.type === "application/pdf") {
     try {
-      const pageCount = await getPdfPageCount(bytes);
-      if (pageCount > 1) return NextResponse.json({ error: "Bepul tahlil uchun bir sahifali PDF yuklang." }, { status: 413 });
+      const info = await getPdfInfo(bytes);
+      if (info.pageCount > 1) return NextResponse.json({ error: "Bepul tahlil uchun bir sahifali PDF yuklang." }, { status: 413 });
+      prefetchedPdfText = info.extractedText;
     } catch {
       return NextResponse.json({ error: "PDF faylni o'qib bo'lmadi." }, { status: 400 });
     }
   }
 
+  console.info("[verdicta/analyze] start", { category, type: file.type, size: file.size, pdfTextChars: prefetchedPdfText.length });
+
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const stage = (name: StageName, label: string, status: "active" | "done" = "active") =>
+      const startedAt = Date.now();
+      const stage = (name: StageName, label: string, status: "active" | "done" = "active") => {
+        console.info(`[verdicta/analyze] ${name}:${status} (${Date.now() - startedAt}ms) ${label}`);
         sendEvent(controller, "stage", { stage: name, label, status });
+      };
       try {
         stage("ocr", "Hujjat skaneri: matn va bandlar ajratilmoqda...");
-        const documentText = await extractText(file, bytes, String(category));
+        const documentText =
+          prefetchedPdfText.length >= 80
+            ? prefetchedPdfText.slice(0, MAX_TEXT_LENGTH)
+            : await extractText(file, bytes, String(category));
         if (!documentText) throw new Error("Hujjatdan o'qiladigan matn topilmadi.");
         stage("ocr", `Matn ajratildi (${documentText.length} belgi)`, "done");
 
@@ -391,8 +408,8 @@ export async function POST(request: NextRequest) {
 
         stage("judge", "Yakuniy xulosa: dalillar tasdiqlanib, hayotiy misollar biriktirilmoqda...");
         const judged = await generateStructured(
-          "Siz xolis huquqiy arbitrsiz. Rekvizitlar tahlili va Huquqiy ekspertiza ma'lumotlarini solishtiring, asossiz xavflarni olib tashlang. Faqat dalil bilan tasdiqlangan xavflarni qoldiring. risk_score QAT'IY 0 dan 100 gacha butun son bo'lsin (1-10 shkalasi EMAS!): 0-34 past xavf, 35-69 o'rta xavf, 70-100 yuqori xavf. Agar 'high' darajadagi xavflar bo'lsa, risk_score kamida 70 bo'lsin. Sodda o'zbek tilida tushuntiring va muzokara uchun aniq amaliy taklif bering. Qonun moddasi berilgan qonun parchalarida tasdiqlanmasa NULL bo'lsin. Javob faqat JSON bo'lsin.",
-          JSON.stringify({ extracted, suspected_risks: suspectedRisks, law_snippets: laws.text }),
+          "Siz xolis huquqiy arbitrsiz. Rekvizitlar tahlili va Huquqiy ekspertiza natijalarini solishtiring, asossiz xavflarni olib tashlang. Faqat dalil bilan tasdiqlangan xavflarni qoldiring. risk_score QAT'IY 0 dan 100 gacha butun son bo'lsin (1-10 shkalasi EMAS!): 0-34 past xavf, 35-69 o'rta xavf, 70-100 yuqori xavf. Agar 'high' darajadagi xavflar bo'lsa, risk_score kamida 70 bo'lsin. Sodda o'zbek tilida tushuntiring va muzokara uchun aniq amaliy taklif bering. Qonun moddasi faqat suspected_risks da tasdiqlangan bo'lsa saqlansin, aks holda NULL. Javob faqat JSON bo'lsin.",
+          JSON.stringify({ extracted, suspected_risks: suspectedRisks }),
           judgeJsonSchema,
           judgeSchema,
         );
@@ -433,6 +450,7 @@ export async function POST(request: NextRequest) {
         });
         controller.close();
       } catch (error) {
+        console.error("[verdicta/analyze] error", error);
         sendEvent(controller, "error", { message: error instanceof Error ? error.message : "Tahlil vaqtida xatolik yuz berdi." });
         controller.close();
       }

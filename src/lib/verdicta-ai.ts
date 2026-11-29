@@ -26,7 +26,7 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
  */
 export async function withVerdictaModelFallback<T>(
   run: (modelName: string) => Promise<T>,
-  timeoutMs = 18000,
+  timeoutMs = 12000,
 ): Promise<T> {
   let lastErr: unknown;
   for (const modelName of VERDICTA_GEMINI_MODELS) {

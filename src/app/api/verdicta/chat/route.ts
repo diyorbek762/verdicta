@@ -40,6 +40,7 @@ const encoder = new TextEncoder();
 export async function POST(request: NextRequest) {
   try {
     const body = chatRequestSchema.parse(await request.json());
+    console.info("[verdicta/chat] start", { category: body.category, qLen: body.question.length });
 
     const systemInstruction = `Siz Verdicta tizimining hujjat bo'yicha yordamchisisiz.
 QAT'IY QOIDALAR:

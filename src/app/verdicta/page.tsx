@@ -193,11 +193,18 @@ export default function VerdictaPage() {
     setStageLogs({ ocr: "Hujjat skaneri: matn va bandlar ajratilmoqda..." });
     setStage("ocr");
 
+    const abortController = new AbortController();
+    const timeoutId = window.setTimeout(() => abortController.abort(), 90000);
+
     try {
       const body = new FormData();
       body.append("file", file);
       body.append("category", category);
-      const response = await fetch("/api/verdicta/analyze", { method: "POST", body });
+      const response = await fetch("/api/verdicta/analyze", {
+        method: "POST",
+        body,
+        signal: abortController.signal,
+      });
       if (!response.ok || !response.body) {
         const payload = await response.json().catch(() => null);
         throw new Error(payload?.error || "Tahlilni boshlash imkoni bo'lmadi.");
@@ -207,6 +214,7 @@ export default function VerdictaPage() {
       const decoder = new TextDecoder();
       let buffer = "";
       let finished = false;
+      let receivedResult = false;
 
       while (!finished) {
         const { value, done } = await reader.read();
@@ -234,14 +242,25 @@ export default function VerdictaPage() {
           }
           if (eventName === "error") throw new Error(data.message);
           if (eventName === "result") {
+            receivedResult = true;
             setVerdict(data as Verdict);
             setStage(null);
           }
         }
       }
+
+      if (!receivedResult) {
+        throw new Error("Tahlil yakunlanmasdan aloqa uzildi. Iltimos, qayta urinib ko'ring.");
+      }
     } catch (caught) {
       setStage(null);
-      setError(caught instanceof Error ? caught.message : "Kutilmagan xatolik yuz berdi.");
+      if (caught instanceof DOMException && caught.name === "AbortError") {
+        setError("Tahlil juda uzoq davom etdi (90 soniya). Qayta urinib ko'ring.");
+      } else {
+        setError(caught instanceof Error ? caught.message : "Kutilmagan xatolik yuz berdi.");
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
     }
   };
 
