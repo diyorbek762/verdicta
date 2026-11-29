@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { inflateSync } from "node:zlib";
 import { SchemaType } from "@google/generative-ai";
 import { createClient } from "@supabase/supabase-js";
 import { Ratelimit } from "@upstash/ratelimit";
@@ -154,6 +155,33 @@ async function generateStructured<T>(
   });
 }
 
+function extractPageCountFromPdfText(text: string): number {
+  const countMatches = [...text.matchAll(/\/Type\s*\/Pages\b(?:(?!>>)[\s\S]){0,350}?\/Count\s+(\d+)/g)]
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (countMatches.length > 0) return Math.max(...countMatches);
+  return (text.match(/\/Type\s*\/Page\b(?!s)/g) || []).length;
+}
+
+function inflatePdfStreams(latin: string): string {
+  const chunks: string[] = [];
+  const re = /stream(?:\r\n|\n|\r)([\s\S]*?)(?:\r\n|\n|\r)?endstream/g;
+  let match: RegExpExecArray | null;
+  let totalBytes = 0;
+  while ((match = re.exec(latin)) !== null && totalBytes < 4 * 1024 * 1024) {
+    const raw = Buffer.from(match[1], "latin1");
+    if (raw.length === 0 || raw.length > 2 * 1024 * 1024) continue;
+    try {
+      const inflated = inflateSync(raw);
+      totalBytes += inflated.length;
+      chunks.push(inflated.toString("latin1"));
+    } catch {
+      // Skip non-Flate streams (e.g., images or compressed fonts without clean zlib framing).
+    }
+  }
+  return chunks.join("\n");
+}
+
 async function getPdfInfo(bytes: Buffer): Promise<{ pageCount: number; extractedText: string }> {
   if (bytes.subarray(0, 5).toString("ascii") !== "%PDF-") {
     throw new Error("Invalid PDF header");
@@ -163,25 +191,32 @@ async function getPdfInfo(bytes: Buffer): Promise<{ pageCount: number; extracted
     if (pdf.numpages > 0) {
       return { pageCount: pdf.numpages, extractedText: (pdf.text || "").trim() };
     }
-  } catch {
-    // Fallback when pdf-parse's bundled pdf.js fails under Next.js server runtime.
+  } catch (err) {
+    console.warn(
+      "[verdicta/analyze] pdf-parse failed, using stream fallback",
+      err instanceof Error ? err.message : String(err),
+    );
   }
   const latin = bytes.toString("latin1");
-  const countMatches = [...latin.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,200}?\/Count\s+(\d+)/g)]
-    .map((m) => Number(m[1]))
-    .filter((n) => Number.isFinite(n) && n > 0);
-  if (countMatches.length > 0) return { pageCount: Math.max(...countMatches), extractedText: "" };
-  const pageMatches = (latin.match(/\/Type\s*\/Page\b(?!s)/g) || []).length;
-  if (pageMatches > 0) return { pageCount: pageMatches, extractedText: "" };
+  const rawPages = extractPageCountFromPdfText(latin);
+  if (rawPages > 0) return { pageCount: rawPages, extractedText: "" };
+
+  const inflated = inflatePdfStreams(latin);
+  const inflatedPages = extractPageCountFromPdfText(inflated);
+  if (inflatedPages > 0) return { pageCount: inflatedPages, extractedText: "" };
+
+  if (/\/Encrypt\b/.test(latin)) {
+    throw new Error("Encrypted PDF is not supported");
+  }
   throw new Error("No PDF pages found");
 }
 
-async function extractText(file: File, bytes: Buffer, category: string) {
+async function extractText(mimeType: string, bytes: Buffer, category: string) {
   return withVerdictaModelFallback(async (modelName) => {
     const model = genAI.getGenerativeModel({ model: modelName });
     const result = await model.generateContent([
       "Rasm yoki PDF sahifasidagi barcha o'qiladigan matnni aynan ko'chiring. Tartib va band raqamlarini saqlang. Tushunarsiz qismlarni [o'qilmadi] deb belgilang. Hech qanday izoh yoki xulosa qo'shmang.",
-      { inlineData: { data: bytes.toString("base64"), mimeType: file.type } },
+      { inlineData: { data: bytes.toString("base64"), mimeType } },
       `Shartnoma turi: ${category}. Faqat hujjatdagi matnni qaytaring.`,
     ]);
     return result.response.text().trim().slice(0, MAX_TEXT_LENGTH);
@@ -323,12 +358,16 @@ async function findRealCase(riskTag: string, clauseText: string): Promise<Matche
 }
 
 export async function POST(request: NextRequest) {
+  console.info("[verdicta/analyze] incoming", { host: request.headers.get("host"), origin: request.headers.get("origin") });
   if (ratelimit) {
     const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
       || request.headers.get("x-real-ip")
       || "127.0.0.1";
     const { success } = await ratelimit.limit(ip);
-    if (!success) return NextResponse.json({ error: "So'rovlar soni oshdi. Bir daqiqadan so'ng qayta urinib ko'ring." }, { status: 429 });
+    if (!success) {
+      console.warn("[verdicta/analyze] rate_limited", { ip });
+      return NextResponse.json({ error: "So'rovlar soni oshdi. Bir daqiqadan so'ng qayta urinib ko'ring." }, { status: 429 });
+    }
   }
 
   const formData = await request.formData();
@@ -336,28 +375,51 @@ export async function POST(request: NextRequest) {
   const category = formData.get("category");
 
   if (!(file instanceof File) || !categories.has(String(category))) {
+    console.warn("[verdicta/analyze] invalid_form", { hasFile: file instanceof File, category: String(category) });
     return NextResponse.json({ error: "Fayl va shartnoma turini tanlang." }, { status: 400 });
   }
-  if (!MIME_TYPES.has(file.type)) {
+  const normalizedMime =
+    file.type === "application/pdf" ||
+    ((!file.type || file.type === "application/octet-stream") && file.name.toLowerCase().endsWith(".pdf"))
+      ? "application/pdf"
+      : file.type;
+
+  console.info("[verdicta/analyze] upload", {
+    category: String(category),
+    name: file.name,
+    rawType: file.type,
+    normalizedMime,
+    size: file.size,
+  });
+
+  if (!MIME_TYPES.has(normalizedMime)) {
+    console.warn("[verdicta/analyze] unsupported_mime", { name: file.name, rawType: file.type, normalizedMime });
     return NextResponse.json({ error: "Faqat PDF yoki JPG, PNG, WEBP fayl qabul qilinadi." }, { status: 415 });
   }
   if (file.size === 0 || file.size > MAX_FILE_SIZE) {
+    console.warn("[verdicta/analyze] invalid_size", { name: file.name, size: file.size });
     return NextResponse.json({ error: "Fayl bo'sh yoki 10 MB dan katta." }, { status: 413 });
   }
 
   const bytes = Buffer.from(await file.arrayBuffer());
   let prefetchedPdfText = "";
-  if (file.type === "application/pdf") {
+  if (normalizedMime === "application/pdf") {
     try {
       const info = await getPdfInfo(bytes);
-      if (info.pageCount > 1) return NextResponse.json({ error: "Bepul tahlil uchun bir sahifali PDF yuklang." }, { status: 413 });
+      console.info("[verdicta/analyze] pdf_info", { pageCount: info.pageCount, extractedChars: info.extractedText.length });
+      if (info.pageCount > 1) {
+        console.warn("[verdicta/analyze] multipage_rejected", { name: file.name, pageCount: info.pageCount });
+        return NextResponse.json({ error: "Bepul tahlil uchun bir sahifali PDF yuklang." }, { status: 413 });
+      }
       prefetchedPdfText = info.extractedText;
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[verdicta/analyze] pdf_read_failed", { name: file.name, size: file.size, error: msg });
       return NextResponse.json({ error: "PDF faylni o'qib bo'lmadi." }, { status: 400 });
     }
   }
 
-  console.info("[verdicta/analyze] start", { category, type: file.type, size: file.size, pdfTextChars: prefetchedPdfText.length });
+  console.info("[verdicta/analyze] start", { category, type: normalizedMime, size: file.size, pdfTextChars: prefetchedPdfText.length });
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -376,7 +438,7 @@ export async function POST(request: NextRequest) {
         const documentText =
           prefetchedPdfText.length >= 80
             ? prefetchedPdfText.slice(0, MAX_TEXT_LENGTH)
-            : await extractText(file, bytes, String(category));
+            : await extractText(normalizedMime, bytes, String(category));
         if (!documentText) throw new Error("Hujjatdan o'qiladigan matn topilmadi.");
         stage("ocr", `Matn ajratildi (${documentText.length} belgi)`, "done", {
           chars: documentText.length,
