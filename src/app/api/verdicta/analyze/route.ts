@@ -144,12 +144,15 @@ async function generateStructured<T>(
   schema: object,
   validate: z.ZodType<T>,
 ): Promise<T> {
-  return withVerdictaModelFallback(async (modelName) => {
-    const model = genAI.getGenerativeModel({
-      model: modelName,
-      systemInstruction: instruction,
-      generationConfig: { responseMimeType: "application/json", responseSchema: schema as never },
-    });
+  return withVerdictaModelFallback(async (modelName, timeoutMs) => {
+    const model = genAI.getGenerativeModel(
+      {
+        model: modelName,
+        systemInstruction: instruction,
+        generationConfig: { responseMimeType: "application/json", responseSchema: schema as never },
+      },
+      { timeout: timeoutMs },
+    );
     const result = await model.generateContent(prompt);
     return validate.parse(JSON.parse(result.response.text()));
   });
@@ -212,8 +215,8 @@ async function getPdfInfo(bytes: Buffer): Promise<{ pageCount: number; extracted
 }
 
 async function extractText(mimeType: string, bytes: Buffer, category: string) {
-  return withVerdictaModelFallback(async (modelName) => {
-    const model = genAI.getGenerativeModel({ model: modelName });
+  return withVerdictaModelFallback(async (modelName, timeoutMs) => {
+    const model = genAI.getGenerativeModel({ model: modelName }, { timeout: timeoutMs });
     const result = await model.generateContent([
       "Rasm yoki PDF sahifasidagi barcha o'qiladigan matnni aynan ko'chiring. Tartib va band raqamlarini saqlang. Tushunarsiz qismlarni [o'qilmadi] deb belgilang. Hech qanday izoh yoki xulosa qo'shmang.",
       { inlineData: { data: bytes.toString("base64"), mimeType } },
