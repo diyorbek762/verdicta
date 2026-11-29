@@ -362,9 +362,14 @@ export async function POST(request: NextRequest) {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const startedAt = Date.now();
-      const stage = (name: StageName, label: string, status: "active" | "done" = "active") => {
+      const stage = (
+        name: StageName,
+        label: string,
+        status: "active" | "done" = "active",
+        meta?: Record<string, unknown>,
+      ) => {
         console.info(`[verdicta/analyze] ${name}:${status} (${Date.now() - startedAt}ms) ${label}`);
-        sendEvent(controller, "stage", { stage: name, label, status });
+        sendEvent(controller, "stage", { stage: name, label, status, ...(meta ? { meta } : {}) });
       };
       try {
         stage("ocr", "Hujjat skaneri: matn va bandlar ajratilmoqda...");
@@ -373,7 +378,9 @@ export async function POST(request: NextRequest) {
             ? prefetchedPdfText.slice(0, MAX_TEXT_LENGTH)
             : await extractText(file, bytes, String(category));
         if (!documentText) throw new Error("Hujjatdan o'qiladigan matn topilmadi.");
-        stage("ocr", `Matn ajratildi (${documentText.length} belgi)`, "done");
+        stage("ocr", `Matn ajratildi (${documentText.length} belgi)`, "done", {
+          chars: documentText.length,
+        });
 
         stage("extractor", "Rekvizitlar tahlili: tomonlar, summalar va majburiyatlar ajratilmoqda...");
         const extracted = await generateStructured(
@@ -386,6 +393,7 @@ export async function POST(request: NextRequest) {
           "extractor",
           `${extracted.parties.length} ta tomon, ${extracted.clauses.length} ta band, ${extracted.penalties.length} ta jarima sharti ajratildi`,
           "done",
+          { extracted },
         );
 
         stage("adversary", "Huquqiy ekspertiza: O'zbekiston kodekslari bo'yicha xavflar tekshirilmoqda...");
@@ -404,6 +412,16 @@ export async function POST(request: NextRequest) {
           "adversary",
           `${suspectedRisks.length} ta shubhali band va ${laws.articleNumbers.size} ta qonun moddasi tekshirildi`,
           "done",
+          {
+            suspectedCount: suspectedRisks.length,
+            lawCount: laws.articleNumbers.size,
+            suspectedPreviews: suspectedRisks.slice(0, 4).map((r) => ({
+              section_ref: r.section_ref,
+              severity: r.severity,
+              risk_tag: r.risk_tag,
+              worst_case_scenario: r.worst_case_scenario,
+            })),
+          },
         );
 
         stage("judge", "Yakuniy xulosa: dalillar tasdiqlanib, hayotiy misollar biriktirilmoqda...");
